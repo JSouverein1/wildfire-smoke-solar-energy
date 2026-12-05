@@ -1,0 +1,10 @@
+statistic,count
+station_days_total,12852
+hms_classified_days_including_ungraded,12408
+hms_smoke_days_all_grades,3347
+hms_no_smoke_days,9061
+hms_classification_missing,444
+smoke_light_days,2150
+smoke_medium_days,659
+smoke_heavy_days,283
+smoke_unknown_density_days,255
