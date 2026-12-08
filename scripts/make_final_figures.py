@@ -1,7 +1,6 @@
-
 """Final wildfire smoke and solar irradiation plots (offline-only).
 Run: python scripts/make_final_figures.py
-Optional: --only-figure2, --only-figure3, --only-figure5, --max-cloud 0.25
+Optional: --only-solar-trends, --only-figure2, --only-figure3, --only-figure5, --max-cloud 0.25
 """
 
 from pathlib import Path
@@ -14,6 +13,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from scipy import stats
 
 # =====================================================================
 # SETTINGS: CHANGE THESE VALUES TO CUSTOMIZE YOUR ANALYSIS
@@ -28,6 +28,10 @@ MIN_HMS_COVERAGE_ANNUAL = 0.90
 MIN_SMOKE_DAYS_PER_GROUP = 2
 MIN_NO_SMOKE_DAYS_PER_GROUP = 2
 MIN_VALID_DAYS_FOR_MONTHLY_MEAN = 1
+
+# Annual June–October all-sky resource availability (NOT low-cloud-filtered)
+MIN_ANNUAL_SOLAR_COVERAGE = 0.80  # e.g. 0.80 means >= 123 of 153 days
+MAKE_ANNUAL_SOLAR_RESOURCE_TRENDS = True
 
 # Daily irradiation and severity: July, August, September in both years
 FIGURE2_YEARS = [2020, 2021]
@@ -60,6 +64,7 @@ SMOKE_COLORS = {"none": "#B0BEC5", "light": "#FDD835",
 SEVERITY = {"none": 0, "light": 1, "medium": 2, "heavy": 3}
 FOLDERS = {
     "annual": "Annual Smoke Days",
+    "solar": "Annual Solar Resource Trends",
     "daily": "Daily Irradiance and Smoke Severity",
     "compare": "Monthly Smoke vs No-Smoke Comparisons",
     "trends": "Monthly Irradiance and Smoke Trends",
@@ -159,6 +164,120 @@ def annual_smoke_days(df, folder, tables):
     fig.savefig(folder / f"{START_YEAR}-{END_YEAR}_Annual_HMS_Smoke_Days.png", dpi=300)
     plt.close(fig)
 
+
+
+def annual_solar_resource_trends(df, folder, tables, min_annual_coverage=MIN_ANNUAL_SOLAR_COVERAGE,
+                                 min_radiation_coverage=MIN_SURFRAD_COVERAGE):
+    """Measure June–October ALL-SKY GHI/DNI/DHI availability over time.
+
+    This is intentionally NOT cloud filtered and NOT HMS smoke filtered.
+    Days must have quality-screened radiation for all three quantities.
+    Annual trend fits exclude years with insufficient measured-day coverage.
+    """
+    expected = {year: sum(calendar.monthrange(year, m)[1] for m in MONTHS)
+                for year in range(START_YEAR, END_YEAR + 1)}
+    records = []
+    for station in STATION_ORDER:
+        for year in range(START_YEAR, END_YEAR + 1):
+            observed = df[(df.station == station) & (df.year == year)]
+            valid = observed[observed.rad_ok]
+            n = len(valid)
+            row = {
+                "station": station, "station_name": STATIONS[station],
+                "year": year, "expected_days": expected[year],
+                "valid_days": n,
+                "annual_coverage": n / expected[year],
+                "eligible_for_trend": n / expected[year] >= min_annual_coverage,
+            }
+            for col, (metric, _) in IRR.items():
+                row[f"{metric.lower()}_mean"] = valid[col].mean() if n else np.nan
+            records.append(row)
+    annual = pd.DataFrame(records)
+    annual.to_csv(tables / f"annual_allsky_solar_resource_{START_YEAR}_{END_YEAR}.csv", index=False)
+
+    trend_rows = []
+    for station in STATION_ORDER:
+        good = annual[(annual.station == station) & annual.eligible_for_trend]
+        for col, (metric, _) in IRR.items():
+            values = good[f"{metric.lower()}_mean"]
+            usable = good[values.notna()]
+            if len(usable) < 3:
+                continue
+            fit = stats.linregress(usable.year.to_numpy(float),
+                                   usable[f"{metric.lower()}_mean"].to_numpy(float))
+            baseline = usable[f"{metric.lower()}_mean"].mean()
+            crit = stats.t.ppf(0.975, len(usable)-2)
+            trend_rows.append({
+                "station": station,
+                "station_name": STATIONS[station],
+                "metric": metric,
+                "n_years": len(usable),
+                "first_eligible_year": int(usable.year.min()),
+                "last_eligible_year": int(usable.year.max()),
+                "mean_kwh_m2_per_day": baseline,
+                "slope_kwh_m2_per_day_per_decade": fit.slope*10,
+                "slope_ci_lower_per_decade": (fit.slope-crit*fit.stderr)*10,
+                "slope_ci_upper_per_decade": (fit.slope+crit*fit.stderr)*10,
+                "percent_change_per_decade": 100*10*fit.slope/baseline if baseline else np.nan,
+                "p_value_ols_annual": fit.pvalue,
+                "r_squared": fit.rvalue**2,
+                "min_annual_coverage": min_annual_coverage,
+            })
+    trends = pd.DataFrame(trend_rows)
+    trends.to_csv(tables / f"annual_allsky_solar_resource_trend_statistics_{START_YEAR}_{END_YEAR}.csv",
+                  index=False)
+
+    # Three different outcome plots, in one folder; four stations per plot.
+    for col, (metric, color) in IRR.items():
+        mean_col = f"{metric.lower()}_mean"
+        fig, axes = plt.subplots(2, 2, figsize=(14, 8.7), sharex=True)
+        for ax, station in zip(axes.flat, STATION_ORDER):
+            s = annual[annual.station == station]
+            good = s[s.eligible_for_trend & s[mean_col].notna()]
+            excluded = s[(~s.eligible_for_trend) & s[mean_col].notna()]
+            ax.scatter(good.year, good[mean_col], color=color, s=48,
+                       zorder=3, label="Year in trend fit")
+            if not excluded.empty:
+                ax.scatter(excluded.year, excluded[mean_col], s=48,
+                           facecolors="none", edgecolors="gray", linewidths=1.5,
+                           zorder=3, label="Incomplete year (not fitted)")
+            match = trends[(trends.station == station) & (trends.metric == metric)]
+            if not match.empty:
+                tr = match.iloc[0]
+                fit = stats.linregress(good.year, good[mean_col])
+                xx = np.linspace(good.year.min(), good.year.max(), 50)
+                ax.plot(xx, fit.intercept + fit.slope*xx, color=color, lw=2,
+                        label="Linear trend")
+                label = f"{STATIONS[station]} | {tr.percent_change_per_decade:+.1f}%/decade, p={tr.p_value_ols_annual:.2f}"
+            else:
+                label = f"{STATIONS[station]} | insufficient eligible years"
+            ax.set_title(label, fontsize=11)
+            ax.set_ylabel(f"Mean daily {metric} (kWh/m²/day)")
+            ax.set_xlim(START_YEAR-.5, END_YEAR+.5)
+            ax.set_xticks(range(START_YEAR, END_YEAR+1, 4))
+            ax.grid(alpha=.25)
+        for ax in axes[1, :]:
+            ax.set_xlabel("Year")
+        fig.suptitle(f"Long-term {metric} availability, June–October {START_YEAR}–{END_YEAR}\n"
+                     "All-sky SURFRAD observations (includes smoke and clouds)",
+                     fontsize=15, y=.99)
+        handles = [Line2D([0], [0], marker="o", linestyle="None", color=color,
+                          label="Annual mean included in fit"),
+                   Line2D([0], [0], marker="o", linestyle="None", color="gray",
+                          markerfacecolor="none", label="Low-coverage year"),
+                   Line2D([0], [0], linestyle="-", color=color,
+                          label="Linear trend")]
+        fig.legend(handles=handles, loc="upper center", ncol=3, frameon=False,
+                   bbox_to_anchor=(.5, .915))
+        fig.text(.5, .025,
+                 f"Yearly trends require ≥{min_annual_coverage:.0%} of June–October days with ≥{min_radiation_coverage:.0%} daytime radiation coverage. "
+                 "No HMS or MODIS cloud restriction.", ha="center", fontsize=9)
+        fig.tight_layout(rect=[0, .055, 1, .86])
+        target = folder / f"{START_YEAR}-{END_YEAR}_Annual_All_Sky_{metric}_Trends.png"
+        fig.savefig(target, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+        print("Saved:", target)
+    return annual, trends
 
 def daily_irradiance(df, folder, tables, cloud_threshold):
     """Six plots: July–September for both 2020 and 2021."""
@@ -506,10 +625,15 @@ def main():
     group.add_argument("--only-figure2", action="store_true")
     group.add_argument("--only-figure3", action="store_true")
     group.add_argument("--only-figure5", action="store_true")
+    group.add_argument("--only-solar-trends", action="store_true")
+    parser.add_argument("--min-annual-solar-coverage", type=float,
+                        default=MIN_ANNUAL_SOLAR_COVERAGE)
     args = parser.parse_args()
     if any(not 0 <= x <= 1 for x in
            [args.max_cloud, args.min_coverage, args.min_hms_coverage]):
         parser.error("Fraction settings must be between 0 and 1")
+    if not 0 < args.min_annual_solar_coverage <= 1:
+        parser.error("--min-annual-solar-coverage must be in (0, 1]")
     if args.min_days_figure3 is not None and args.min_days_figure3 < 1:
         parser.error("--min-days-figure3 must be at least 1")
     path = args.input or (args.project_dir / "data" / "processed" /
@@ -520,7 +644,12 @@ def main():
     folders, tables = setup_dirs(args.project_dir)
     only = ("daily" if args.only_figure2 else
             "compare" if args.only_figure3 else
-            "cases" if args.only_figure5 else None)
+            "cases" if args.only_figure5 else
+            "solar" if args.only_solar_trends else None)
+    if only in [None, "solar"] and MAKE_ANNUAL_SOLAR_RESOURCE_TRENDS:
+        annual_solar_resource_trends(df, folders["solar"], tables,
+                                    min_annual_coverage=args.min_annual_solar_coverage,
+                                    min_radiation_coverage=args.min_coverage)
     if only is None and MAKE_FIGURE_1:
         annual_smoke_days(df, folders["annual"], tables)
     if only in [None, "daily"] and MAKE_FIGURE_2:

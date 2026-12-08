@@ -14,6 +14,7 @@ Methods:
     and extraterrestrial horizontal irradiation; SE clustered by calendar year.
   - Relative severity model (none/light/medium/heavy)
   - Cloud-cover sensitivity analysis.
+  - All-sky annual GHI, DNI and DHI trends (no MODIS/HMS filter).
 
 This is observational and descriptive; do not interpret coefficients as causal.
 """
@@ -39,6 +40,7 @@ END_YEAR = 2025
 MONTHS = [6, 7, 8, 9, 10]
 MAX_CLOUD_FRACTION = 0.10
 MIN_SURFRAD_COVERAGE = 0.98
+MIN_ANNUAL_SOLAR_COVERAGE = 0.80
 MIN_HMS_COVERAGE_MONTH = 0.90
 MIN_HMS_COVERAGE_YEAR = 0.90
 MIN_SMOKE_DAYS = 2
@@ -137,6 +139,58 @@ def annual_smoke_trends(df):
                           smoke_days_last_valid=int(s.iloc[-1].smoke_days)))
     return annual, pd.DataFrame(trend)
 
+
+
+def annual_solar_resource_trends(df, min_annual_coverage=MIN_ANNUAL_SOLAR_COVERAGE):
+    """Annual all-sky SURFRAD availability: independent of smoke/cloud filtering.
+
+    An annual mean requires >=80% of June-October days with all three
+    radiation variables measured to >=98% daytime coverage. Years with fewer
+    observations are retained in the annual CSV but excluded from trend fits.
+    """
+    valid = (df.surfrad_status.eq("ok")
+             & df[["ghi_coverage", "dni_coverage", "dhi_coverage"]]
+               .ge(MIN_SURFRAD_COVERAGE).all(axis=1)
+             & df[list(VARIABLES)].notna().all(axis=1)
+             & df[list(VARIABLES)].ge(0).all(axis=1))
+    annual_records = []
+    for station, name in STATIONS.items():
+        for year in range(START_YEAR, END_YEAR+1):
+            season = df[(df.station==station) & (df.year==year)]
+            valid_season = season.loc[valid.loc[season.index]]
+            expected = sum(calendar.monthrange(year, m)[1] for m in MONTHS)
+            n = len(valid_season)
+            row = dict(station=station, station_name=name, year=year,
+                       expected_days=expected, valid_days=n,
+                       annual_coverage=n/expected,
+                       eligible_for_trend=n/expected >= min_annual_coverage)
+            for col, metric in VARIABLES.items():
+                row[f"{metric.lower()}_mean"] = valid_season[col].mean() if n else np.nan
+            annual_records.append(row)
+    annual = pd.DataFrame(annual_records)
+    rows = []
+    for station, name in STATIONS.items():
+        eligible = annual[(annual.station==station) & annual.eligible_for_trend]
+        for col, metric in VARIABLES.items():
+            subset = eligible[eligible[f"{metric.lower()}_mean"].notna()]
+            if len(subset) < 3:
+                continue
+            fit = stats.linregress(subset.year.to_numpy(float),
+                                   subset[f"{metric.lower()}_mean"].to_numpy(float))
+            base = subset[f"{metric.lower()}_mean"].mean()
+            crit = stats.t.ppf(.975, len(subset)-2)
+            rows.append(dict(station=station, station_name=name, metric=metric,
+                             n_years=len(subset),
+                             first_eligible_year=int(subset.year.min()),
+                             last_eligible_year=int(subset.year.max()),
+                             mean_kwh_m2_per_day=base,
+                             slope_kwh_m2_per_day_per_decade=fit.slope*10,
+                             slope_ci_lower_per_decade=(fit.slope-crit*fit.stderr)*10,
+                             slope_ci_upper_per_decade=(fit.slope+crit*fit.stderr)*10,
+                             percent_change_per_decade=100*fit.slope*10/base if base else np.nan,
+                             p_value_ols_annual=fit.pvalue, r_squared=fit.rvalue**2,
+                             min_annual_coverage=min_annual_coverage))
+    return annual, pd.DataFrame(rows)
 
 def matched_data(df, cloud_fraction):
     valid = (df.graded_smoke_classification & df.radiation_ok
@@ -272,6 +326,74 @@ def year_clustered_regressions(matched_days, severity=False):
     return pd.DataFrame(rows)
 
 
+
+
+def station_specific_regressions(matched_days):
+    """Re-fit the exact primary fixed-effects model separately at each station.
+
+    Uses the same eligible station-month-year blocks as the pooled model;
+    does NOT change the filtering, controls, or variance calculation.
+    """
+    frames = []
+    for code, label in STATIONS.items():
+        subset = matched_days[matched_days.station.eq(code)].copy()
+        if subset.year.nunique() < 5:
+            print(f"Skipping {label}: fewer than 5 distinct calendar years.")
+            continue
+        result = year_clustered_regressions(subset, severity=False)
+        if result.empty:
+            continue
+        result.insert(0, "station_name", label)
+        result.insert(0, "station", code)
+        frames.append(result)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def plot_station_specific_effects(results, target):
+    """Three panels: adjusted smoke/non-smoke difference by station (95% CI)."""
+    if results.empty:
+        return
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5.5), sharex=True)
+    colors = {"GHI":"#0072B2", "DNI":"#009E73", "DHI":"#CC79A7"}
+    stations = list(STATIONS)
+    for ax, metric in zip(axes, VARIABLES.values()):
+        sub = results[results.outcome.eq(metric)].set_index("station").reindex(stations)
+        y = sub.relative_percent_vs_control_mean.to_numpy(dtype=float)
+        lo = sub.relative_ci_low.to_numpy(dtype=float)
+        hi = sub.relative_ci_high.to_numpy(dtype=float)
+        ax.errorbar(np.arange(len(stations)), y,
+                    yerr=[np.maximum(0, y - lo), np.maximum(0, hi - y)],
+                    marker="o", linestyle="none", markersize=7,
+                    capsize=4, elinewidth=2, color=colors[metric])
+        ax.axhline(0, color="#4a4a4a", linewidth=1)
+        ax.set_title(metric, fontsize=14, fontweight="bold")
+        ax.set_ylabel("Adjusted difference vs. no-smoke mean (%)")
+        ax.set_xticks(np.arange(len(stations)), [STATIONS[s] for s in stations], rotation=35, ha="right")
+        ax.grid(axis="y", alpha=0.23)
+    fig.suptitle("Smoke versus no-smoke irradiation by location", fontsize=16)
+    fig.text(0.5, 0.045, "Station-year-month comparisons; 95% CIs with year-clustered standard errors."
+             " Associations, not causal effects.", ha="center", fontsize=10)
+    fig.tight_layout(rect=[0, 0.12, 1, 0.92])
+    fig.savefig(target, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def print_station_specific_table(results):
+    if results.empty:
+        print("No station-specific adjusted models could be estimated.")
+        return
+    summary = results[["station_name", "outcome", "coefficient", "ci_low",
+                       "ci_high", "relative_percent_vs_control_mean",
+                       "p_value_approx", "n_station_days", "n_matched_blocks",
+                       "n_year_clusters"]].copy()
+    summary.columns = ["Station", "Metric", "Diff (kWh/m²/day)", "CI lower", "CI upper",
+                       "Relative diff (%)", "p-value", "Days", "Blocks", "Years"]
+    for col in ["Diff (kWh/m²/day)", "CI lower", "CI upper", "Relative diff (%)"]:
+        summary[col] = summary[col].map(lambda v: f"{v:+.3f}")
+    summary["p-value"] = summary["p-value"].map(lambda v: f"{v:.3g}")
+    print("\nADJUSTED SMOKE VS NON-SMOKE BY STATION")
+    print(summary.to_string(index=False))
+
 def sensitivity_table(df, default_cloud):
     rows=[]
     thresholds=sorted(set(CLOUD_SENSITIVITIES+[default_cloud]))
@@ -322,7 +444,7 @@ def sfnum(value,digits=2):
     return "NA" if not np.isfinite(value) else f"{value:.{digits}f}"
 
 
-def save_markdown(out, audit, trends, paired, adjusted, severity, sensitivity, threshold):
+def save_markdown(out, audit, trends, solar_trends, paired, adjusted, station_adjusted, severity, sensitivity, threshold):
     metrics = ["GHI","DNI","DHI"]
     dat = {r["statistic"]: int(r["count"]) for _,r in audit.iterrows()}
     matched_any = adjusted[adjusted.treatment.eq("any smoke")]
@@ -342,6 +464,12 @@ def save_markdown(out, audit, trends, paired, adjusted, severity, sensitivity, t
     for metric in metrics:
         r=matched_any[matched_any.outcome.eq(metric)].iloc[0]
         s.append(f"| {metric} | {sfnum(r.coefficient,3)} ({sfnum(r.ci_low,3)}, {sfnum(r.ci_high,3)}) {r.unit} | {sfnum(r.relative_percent_vs_control_mean,1)}% | {r.p_value_approx:.2g} |")
+    s += ["", "## Location-specific adjusted associations", "",
+          "The primary regression was re-estimated independently for each station, using exactly its matched observations. CIs/p-values use calendar-year clustering within that station; smaller samples imply greater uncertainty.", "",
+          "| Station | Metric | Adjusted difference (kWh/m²/day) | 95% CI | Relative change | Approx. p | Days | Blocks |",
+          "|---|---|---:|---:|---:|---:|---:|---:|"]
+    for _,r in station_adjusted.iterrows():
+        s.append(f"| {r.station_name} | {r.outcome} | {sfnum(r.coefficient,3)} | ({sfnum(r.ci_low,3)}, {sfnum(r.ci_high,3)}) | {sfnum(r.relative_percent_vs_control_mean,1)}% | {r.p_value_approx:.2g} | {int(r.n_station_days)} | {int(r.n_matched_blocks)} |")
     s += ["", "**Important:** These are conditional observational associations, not causal estimates of what the smoke alone did. The sample is limited to matched, low-cloud station-month-year blocks.",
           "", "## Unadjusted matched-block medians", "",
           "Median of each block's percentage change: `100 × (mean smoke-day irradiation − mean no-smoke-day irradiation) / mean no-smoke-day irradiation`. Bootstrap confidence intervals resample **calendar years** (not individual station-days), retaining all eligible stations and months for sampled years.",
@@ -349,6 +477,20 @@ def save_markdown(out, audit, trends, paired, adjusted, severity, sensitivity, t
     for metric in metrics:
         r=paired[(paired.scope=="all_stations")&(paired.metric==metric)].iloc[0]
         s.append(f"| {metric} | {sfnum(r.median_difference_percent,1)}% ({sfnum(r.median_ci_low,1)}%, {sfnum(r.median_ci_high,1)}%) | {int(r.n_positive)}/{int(r.n_matched_blocks)} |")
+    s += ["", "## Long-term solar resource availability (all-sky annual trends)", "",
+          f"These descriptive trends use June–October annual mean daily GHI, DNI, and DHI with ≥{MIN_SURFRAD_COVERAGE:.0%} SURFRAD daytime measurement coverage. "
+          "They intentionally include smoky AND non-smoky, cloudy AND clear days. "
+          f"An annual mean is used for the trend only when ≥{float(solar_trends.min_annual_coverage.iloc[0]):.0%} of the season has qualifying measurements. "
+          "They are not the same sample or model as the matched low-cloud smoke comparisons.", "",
+          "| Station | Metric | Eligible years | Mean (kWh/m²/day) | Trend (%/decade) | 95% slope CI (kWh/m²/day/decade) | p-value |",
+          "|---|---|---:|---:|---:|---:|---:|"]
+    for _, r in solar_trends.iterrows():
+        s.append(f"| {r.station_name} | {r.metric} | {int(r.n_years)} ({int(r.first_eligible_year)}–{int(r.last_eligible_year)}) | "
+                 f"{r.mean_kwh_m2_per_day:.3f} | {r.percent_change_per_decade:+.2f}% | "
+                 f"[{r.slope_ci_lower_per_decade:+.3f}, {r.slope_ci_upper_per_decade:+.3f}] | {r.p_value_ols_annual:.3f} |")
+    s += ["", "Caution: These fits use annual averages and ordinary least squares; "
+          "year-to-year weather variation, missing data, instrument changes and potential autocorrelation may affect interpretation. "
+          "Absence of a statistically significant trend does not prove that smoke has no effect.", ""]
     s += ["", "## Changes in HMS-detected smoke-day counts", "",
           "Linear regression of **number of smoke days per June–October season** versus calendar year. The first partial HMS season (2005) is excluded; years with <90% valid HMS classifications are excluded. All detected smoky days are counted, including ones with unknown density.",
           "", "| Station | Years | Change in smoke days per year (95% CI) | Approx. p |", "|---|---:|---:|---:|"]
@@ -378,7 +520,7 @@ def save_markdown(out, audit, trends, paired, adjusted, severity, sensitivity, t
     (out/"STATISTICAL_FINDINGS.md").write_text("\n".join(s),encoding="utf-8")
 
 
-def create_results_table(out, audit, trends, paired, adjusted, severity, sensitivity, threshold):
+def create_results_table(out, audit, trends, solar_trends, paired, adjusted, station_adjusted, severity, sensitivity, threshold):
     """Create ONE sortable table of every result, plus an easy-to-read Markdown table.
 
     The flat CSV contains both significant and nonsignificant findings; no
@@ -425,6 +567,15 @@ def create_results_table(out, audit, trends, paired, adjusted, severity, sensiti
             r.n_matched_blocks, r.n_year_clusters, threshold,
             "Station-year-month fixed effects; MODIS cloud + solar geometry controls; SE clustered by year")
 
+    for _, r in station_adjusted.iterrows():
+        add("Adjusted: any smoke by station", r.station_name, r.outcome,
+            "Smoke versus no smoke", r.coefficient, r.unit,
+            r.ci_low, r.ci_high, r.p_value_approx,
+            r.relative_percent_vs_control_mean,
+            r.n_station_days, r.n_smoke_days, r.n_no_smoke_days,
+            r.n_matched_blocks, r.n_year_clusters, threshold,
+            "Separate station regression; station-year-month fixed effects; year-clustered SE")
+
     for _, r in severity.iterrows():
         add("Adjusted: smoke severity", "All stations", r.outcome,
             f"{r.treatment.title()} versus no smoke", r.coefficient, r.unit,
@@ -449,6 +600,17 @@ def create_results_table(out, audit, trends, paired, adjusted, severity, sensiti
             "days per year", r.slope_ci_lower, r.slope_ci_upper, r.p_value,
             n_years=r.n_years,
             note="Linear trend of detected June–October smoke-day counts; excludes incomplete HMS years")
+
+    for _, r in solar_trends.iterrows():
+        add("Annual all-sky solar resource trend", r.station_name, r.metric,
+            f"Annual June–October mean, {int(r.first_eligible_year)}–{int(r.last_eligible_year)}",
+            r.slope_kwh_m2_per_day_per_decade,
+            "kWh/m²/day per decade",
+            r.slope_ci_lower_per_decade, r.slope_ci_upper_per_decade,
+            r.p_value_ols_annual,
+            r.percent_change_per_decade,
+            n_years=r.n_years,
+            note="All sky, smoke & nonsmoke; annual mean requires 80% season coverage; OLS across annual means. Separate from low-cloud regressions")
 
     for _, r in sensitivity.iterrows():
         add("Cloud sensitivity", "All stations", r.metric,
@@ -490,6 +652,12 @@ def create_results_table(out, audit, trends, paired, adjusted, severity, sensiti
         estimate=fm(r.coefficient,3)
         unit="kWh/m²/day"
         md.append(f"| {r.outcome} | {estimate} {unit} | [{fm(r.ci_low,3)}, {fm(r.ci_high,3)}] | {fm(r.relative_percent_vs_control_mean,1)}% | {p_str(r.p_value_approx)} | {int(r.n_station_days):,} days / {int(r.n_matched_blocks)} blocks |")
+    md += ["", "## Adjusted smoke versus non-smoke by station", "",
+           "Same qualifying observations and controls as the pooled model; model re-estimated separately for each station. All comparisons shown, including nonsignificant results.", "",
+           "| Station | Measurement | Adjusted difference (kWh/m²/day) | 95% CI | Relative change | p-value | Days | Matched blocks | Years |",
+           "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for _,r in station_adjusted.iterrows():
+        md.append(f"| {r.station_name} | {r.outcome} | {fm(r.coefficient,3)} | [{fm(r.ci_low,3)}, {fm(r.ci_high,3)}] | {fm(r.relative_percent_vs_control_mean,1)}% | {p_str(r.p_value_approx)} | {int(r.n_station_days)} | {int(r.n_matched_blocks)} | {int(r.n_year_clusters)} |")
     md += ["", "## Unadjusted within-month matched comparisons (all stations)", "",
            "| Measurement | Median difference | 95% year-bootstrap CI | Positive blocks | p-value (exploratory Wilcoxon) |",
            "|---|---:|---:|---:|---:|"]
@@ -505,6 +673,12 @@ def create_results_table(out, audit, trends, paired, adjusted, severity, sensiti
            "|---|---:|---:|---:|---:|"]
     for _,r in trends.iterrows():
         md.append(f"| {r.station_name} | {int(r.n_years)} | {fm(r.smoke_days_per_year_slope,2)} | [{fm(r.slope_ci_lower,2)}, {fm(r.slope_ci_upper,2)}] | {p_str(r.p_value)} |")
+    md += ["", "## Annual all-sky GHI, DNI and DHI trends", "",
+           "These are whole-season observed solar resources including cloudy and smoky days; not the filtered matched sample.", "",
+           "| Station | Metric | Years in fit | Mean (kWh/m²/day) | Slope (kWh/m²/day/decade) | Relative trend (%/decade) | p-value |",
+           "|---|---|---:|---:|---:|---:|---:|"]
+    for _,r in solar_trends.iterrows():
+        md.append(f"| {r.station_name} | {r.metric} | {int(r.n_years)} | {r.mean_kwh_m2_per_day:.3f} | {r.slope_kwh_m2_per_day_per_decade:+.3f} | {r.percent_change_per_decade:+.2f}% | {r.p_value_ols_annual:.3f} |")
     md += ["", "## Sensitivity to cloud threshold", "",
            "| Max cloud fraction | Measurement | Difference | 95% CI | Relative change | Matched blocks | Days |",
            "|---:|---|---:|---:|---:|---:|---:|"]
@@ -540,7 +714,10 @@ def main():
     parser.add_argument("--input",type=Path)
     parser.add_argument("--output",type=Path)
     parser.add_argument("--max-cloud",type=float,default=MAX_CLOUD_FRACTION)
+    parser.add_argument("--min-annual-solar-coverage",type=float,default=MIN_ANNUAL_SOLAR_COVERAGE)
     args=parser.parse_args()
+    if not 0<args.min_annual_solar_coverage<=1:
+        parser.error("--min-annual-solar-coverage must be in (0, 1]")
     if not 0<=args.max_cloud<=1:
         parser.error("--max-cloud must be between 0 and 1")
     data_path=args.input or args.project_dir/"data"/"processed"/"master_station_days.csv"
@@ -554,6 +731,10 @@ def main():
     annual,trends=annual_smoke_trends(df)
     annual.to_csv(out/"annual_smoke_day_counts.csv",index=False)
     trends.to_csv(out/"annual_smoke_trend_statistics.csv",index=False)
+    solar_annual, solar_trends = annual_solar_resource_trends(
+        df, min_annual_coverage=args.min_annual_solar_coverage)
+    solar_annual.to_csv(out/"annual_allsky_solar_resource_2005_2025.csv",index=False)
+    solar_trends.to_csv(out/"annual_allsky_solar_resource_trend_statistics_2005_2025.csv",index=False)
     blocks, days=matched_data(df,args.max_cloud)
     if blocks.empty or days.year.nunique() < 5:
         raise RuntimeError("Too few matched blocks / years for inferential analysis. Try larger --max-cloud.")
@@ -562,15 +743,26 @@ def main():
     paired.to_csv(out/"within_month_median_comparison_statistics.csv",index=False)
     adjusted=year_clustered_regressions(days,severity=False)
     adjusted.to_csv(out/"adjusted_smoke_vs_no_smoke_statistics.csv",index=False)
+    station_adjusted = station_specific_regressions(days)
+    station_adjusted.to_csv(out/"adjusted_smoke_vs_no_smoke_by_station.csv", index=False)
+    plot_station_specific_effects(
+        station_adjusted, out / f"{START_YEAR}-{END_YEAR}_smoke_vs_no_smoke_by_station.png")
     severity=year_clustered_regressions(days,severity=True)
     severity.to_csv(out/"adjusted_smoke_severity_statistics.csv",index=False)
     sensitivity=sensitivity_table(df,args.max_cloud)
     sensitivity.to_csv(out/"cloud_threshold_sensitivity.csv",index=False)
     plot_severity(severity,out/f"{START_YEAR}-{END_YEAR}_adjusted_smoke_severity_effects.png")
-    save_markdown(out,audit,trends,paired,adjusted,severity,sensitivity,args.max_cloud)
-    results_table=create_results_table(out,audit,trends,paired,adjusted,severity,sensitivity,args.max_cloud)
+    save_markdown(out,audit,trends,solar_trends,paired,adjusted,station_adjusted,severity,sensitivity,args.max_cloud)
+    results_table=create_results_table(out,audit,trends,solar_trends,paired,adjusted,station_adjusted,severity,sensitivity,args.max_cloud)
     print(f"Processed {len(df):,} station-days, {len(blocks)} matched blocks, {len(days)} matched days.")
     print_summary_results_table(results_table)
+    print_station_specific_table(station_adjusted)
+    print("\nALL-SKY ANNUAL SOLAR RESOURCE TRENDS — % PER DECADE")
+    print(solar_trends[["station_name","metric","n_years",
+                        "percent_change_per_decade","p_value_ols_annual"]]
+          .to_string(index=False, formatters={
+              "percent_change_per_decade": lambda x: f"{x:+.3f}%",
+              "p_value_ols_annual": lambda x: f"{x:.3f}"}))
     print("\nFiles written to",out)
     print("No data downloaded.")
 
