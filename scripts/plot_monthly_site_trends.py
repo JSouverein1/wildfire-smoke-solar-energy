@@ -93,7 +93,7 @@ def plot_month_figure(summary, month, years, max_cloud, output_file):
             years,
             site["avg_ghi_kwh_m2"],
             marker="o",
-            linewidth=2,
+            linestyle="None",
             color="blue",
             label="GHI",
         )
@@ -101,7 +101,7 @@ def plot_month_figure(summary, month, years, max_cloud, output_file):
             years,
             site["avg_dni_kwh_m2"],
             marker="o",
-            linewidth=2,
+            linestyle="None",
             color="green",
             label="DNI",
         )
@@ -109,7 +109,7 @@ def plot_month_figure(summary, month, years, max_cloud, output_file):
             years,
             site["avg_dhi_kwh_m2"],
             marker="o",
-            linewidth=2,
+            linestyle="None",
             color="purple",
             label="DHI",
         )
